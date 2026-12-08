@@ -1,14 +1,21 @@
 package server;
 
+import common.FileProtocol;
 import java.awt.*;
 import java.awt.event.*;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.StringTokenizer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
 import java.util.Vector;
+import java.util.concurrent.TimeUnit;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -23,7 +30,7 @@ public class Server2025 extends JFrame implements ActionListener {
 
 	// 소켓 생성 및 연결 부분
 	private ServerSocket serverSocket; // 서버 소켓
-	private Socket cs; // 클라이언트 소켓
+	private final Vector<ClientInfo> connections = new Vector<>(); // 로그인 대기 중인 연결도 종료한다.
 	private int port = 12345; // 기본 포트 번호
 
 	// 기타 변수 관리
@@ -37,7 +44,12 @@ public class Server2025 extends JFrame implements ActionListener {
 
 	public void initGUI() {
 		setTitle("Server Application"); // 프레임 제목 설정
-		setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE); // 종료 시 프로그램 종료
+		setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+		addWindowListener(new WindowAdapter() {
+			@Override public void windowClosing(WindowEvent e) {
+				if (serverSocket != null && !serverSocket.isClosed()) stopServer();
+			}
+		});
 		setBounds(30, 100, 321, 370); // 프레임 위치 및 크기 설정
 
 		contentPane = new JPanel();
@@ -108,342 +120,432 @@ public class Server2025 extends JFrame implements ActionListener {
 	}
 
 	private void stopServer() {
-		// 접속해 있는 모든 클라이언트에게 서버 종료 알림을 보낸 후 정리
-		for (ClientInfo c : clientVC) {
-			c.sendMsg("ServerShutdown/Bye"); // 서버 종료 안내 메시지 전송
+		stopBtn.setEnabled(false);
+		ClientInfo[] clients;
+		synchronized (connections) {
 			try {
-				c.closeStreams(); // 클라이언트의 입출력 스트림 및 소켓 정리
+				serverSocket.close();
 			} catch (IOException e) {
-				e.printStackTrace(); // 정리 과정 중 발생한 예외 출력
+				textArea.append("서버 종료 오류: " + e.getMessage() + "\n");
 			}
+			clients = connections.toArray(new ClientInfo[0]);
 		}
-
-		try {
-			// 서버 소켓이 열려 있다면 닫기
-			if (serverSocket != null && !serverSocket.isClosed()) {
-				serverSocket.close(); // 서버 소켓 종료
+		new Thread(() -> {
+			// 종료 알림은 가능하면 전달하되, 응답하지 않는 연결 때문에 종료가 멈추지 않게 한다.
+			for (ClientInfo c : clients) {
+				if (clientVC.contains(c)) c.sendMsg("ServerShutdown/Bye");
+				else c.closeStreams();
 			}
-			roomVC.removeAllElements(); // 모든 방 정보 삭제
-		} catch (IOException e) {
-			e.printStackTrace(); // 서버 소켓 종료 중 발생한 예외 출력
-		}
-
-		// GUI 상태 원복
-		startBtn.setEnabled(true); // 다시 서버 시작할 수 있도록 활성화
-		port_tf.setEditable(true); // 포트 번호 다시 수정 가능
-		stopBtn.setEnabled(false); // 서버가 꺼졌으므로 중지 버튼 비활성화
+			try {
+				try {
+					long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+					for (ClientInfo c : clients)
+						TimeUnit.NANOSECONDS.timedJoin(c, deadline - System.nanoTime());
+				} finally {
+					for (ClientInfo c : clients) c.closeStreams();
+				}
+				// 각 연결의 finally가 방과 임시 파일을 정리한 뒤에 재시작을 허용한다.
+				for (ClientInfo c : clients) c.join();
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			SwingUtilities.invokeLater(() -> {
+				startBtn.setEnabled(true);
+				port_tf.setEditable(true);
+			});
+		}, "server-stop").start();
 	}
 
 	private void waitForClientConnection() {
-		// 클라이언트 접속을 기다리는 별도 스레드 생성
-		new Thread(new Runnable() {
-			@Override
-			public void run() {
-				try {
-					// 서버 소켓이 닫히지 않은 동안 계속 접속 대기
-					while (!serverSocket.isClosed()) {
-						textArea.append("클라이언트 Socket 접속 대기중\n");
-						// 클라이언트 접속을 기다렸다가, 접속하면 소켓 반환
-						Socket clientSocket = serverSocket.accept();
-						textArea.append("클라이언트 Socket 접속 완료\n");
-
-						// 새 클라이언트 정보를 관리할 스레드 생성 및 시작
-						ClientInfo client = new ClientInfo(clientSocket);
+		ServerSocket listener = serverSocket;
+		new Thread(() -> {
+			try {
+				while (!listener.isClosed()) {
+					Socket socket = listener.accept();
+					synchronized (connections) {
+						if (listener.isClosed()) {
+							socket.close();
+							break;
+						}
+						ClientInfo client = new ClientInfo(socket);
+						connections.add(client);
 						client.start();
 					}
-				} catch (IOException e) {
-					// 서버 소켓이 닫히지 않은 상태에서만 오류 메시지 출력
-					if (!serverSocket.isClosed()) {
-						textArea.append("클라이언트 연결 수락 중 오류 발생: " + e.getMessage() + "\n");
-					}
 				}
+			} catch (IOException e) {
+				if (!listener.isClosed()) textArea.append("클라이언트 연결 오류: " + e.getMessage() + "\n");
 			}
-		}).start();
+		}, "server-accept").start();
 	}
 
 	class ClientInfo extends Thread {
+		private final Socket clientSocket;
+		private final ClientOutbox outbox = new ClientOutbox();
 		private DataInputStream dis;
 		private DataOutputStream dos;
-		private Socket clientSocket;
 		private String clientID = "";
-		private String roomID = ""; // 현재 클라이언트가 들어가 있는 채팅방 ID
+		private RoomInfo room; // 방 이름이 같아도 다시 만든 방은 별개의 객체다.
+		private Upload upload; // 이 연결의 수신 스레드만 수정한다.
 
 		public ClientInfo(Socket socket) {
-			try {
-				this.clientSocket = socket;
-				dis = new DataInputStream(clientSocket.getInputStream());
-				dos = new DataOutputStream(clientSocket.getOutputStream());
-				initNewClient(); // 새 클라이언트 접속 초기화(아이디 등록, 기존 정보 전송 등)
-			} catch (IOException e) {
-				textArea.append("통신 오류 발생: " + e.getMessage() + "\n");
-			}
+			clientSocket = socket;
 		}
 
+		@Override
 		public void run() {
 			try {
-				String msg = "";
-				while (true) {
-					msg = dis.readUTF();
-					parseMsg(msg); // 수신한 메시지를 프로토콜에 따라 해석/처리
-				}
+				dis = new DataInputStream(clientSocket.getInputStream());
+				dos = new DataOutputStream(clientSocket.getOutputStream());
+				if (!initNewClient()) return;
+				Thread.ofVirtual().name("client-output").start(this::sendOutput);
+				while (!clientSocket.isClosed()) parseMsg(dis.readUTF());
 			} catch (IOException e) {
-				handleClientExitProtocol();
+				// 네트워크 끊김도 정상 퇴장과 같은 경로로 정리한다.
+			} finally {
+				closeStreams();
+				try {
+					handleClientExitProtocol();
+				} finally {
+					connections.remove(this);
+				}
 			}
 		}
 
-		private void initNewClient() {
-			// 클라이언트가 보낸 ID를 등록하고, 중복 여부 확인 후 처리
-			while (true) {
-				try {
-					clientID = dis.readUTF();
-
-					// 현재 접속 중인 클라이언트 목록에서 ID 중복 여부 검사
-					boolean isDuplicate = false;
-					for (int i = 0; i < clientVC.size(); i++) {
-						ClientInfo c = clientVC.elementAt(i);
+		private boolean initNewClient() throws IOException {
+			clientID = dis.readUTF();
+			ClientInfo[] existing;
+			// 등록 직후 다른 스레드가 보내는 알림이 로그인 응답보다 앞서지 않도록 한다.
+			synchronized (outbox) {
+				synchronized (clientVC) {
+					for (ClientInfo c : clientVC) {
 						if (c.clientID.equals(clientID)) {
-							isDuplicate = true;
-							break;
+							// 미등록 연결이므로 아직 출력 스레드가 없다.
+							dos.writeUTF("DuplicateClientID");
+							return false;
 						}
 					}
-
-					if (isDuplicate) {
-						// ID가 중복인 경우 클라이언트에게 알리고 연결 종료
-						sendMsg("DuplicateClientID");
-						closeStreams();
-						break;
-
-					} else {
-						sendMsg("GoodClientID");
-
-						textArea.append("new Client: " + clientID + "\n");
-
-						// 새 클라이언트에게 기존 클라이언트 목록 전송
-						for (int i = 0; i < clientVC.size(); i++) {
-							ClientInfo c = clientVC.elementAt(i);
-							sendMsg("OldClient/" + c.clientID);
-						}
-
-						// 기존 클라이언트들에게 새 클라이언트 접속을 방송
-						broadCast("NewClient/" + clientID);
-
-						// 새 클라이언트에게 기존 방 목록 전송
-						for (RoomInfo r : roomVC) {
-							sendMsg("OldRoom/" + r.roomID);
-						}
-
-						// 방 목록 JList 갱신 요청 메시지 전송
-						sendMsg("RoomJlistUpdate/Update");
-						// 접속 중인 클라이언트 목록에 자신 추가
-						clientVC.add(this);
-						// 전체 클라이언트 목록 갱신 방송
-						broadCast("ClientJlistUpdate/Update");
-						break;
-					}
-				} catch (IOException e) {
-					textArea.append("통신 중 오류 발생: " + e.getMessage() + "\n");
-					break;
+					existing = clientVC.toArray(new ClientInfo[0]);
+					clientVC.add(this);
 				}
+				sendMsg("GoodClientID");
+				for (ClientInfo c : existing) sendMsg("OldClient/" + c.clientID);
+				for (RoomInfo r : roomVC.toArray(new RoomInfo[0])) sendMsg("OldRoom/" + r.roomID);
+				sendMsg("RoomJlistUpdate/Update");
+			}
+			textArea.append("new Client: " + clientID + "\n");
+			for (ClientInfo c : existing) c.sendMsg("NewClient/" + clientID);
+			broadCast("ClientJlistUpdate/Update");
+			return true;
+		}
+
+		// 로그인 후에는 이 스레드만 소켓에 쓴다. 다운로드 중에도 수신 스레드는 채팅과 퇴장 요청을 처리한다.
+		private void sendOutput() {
+			byte[] buffer = new byte[FileProtocol.CHUNK_BYTES];
+			try {
+				String message;
+				while ((message = outbox.nextFrame(buffer)) != null) {
+					dos.writeUTF(message);
+					if (message.equals("ServerShutdown/Bye")) break;
+				}
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			} catch (IOException e) {
+				// 연결이 끊기면 수신 스레드도 깨워 방과 파일을 정리한다.
+			} finally {
+				closeStreams();
 			}
 		}
 
 		void sendMsg(String msg) {
-			// 현재 클라이언트에게 문자열 메시지 전송
-			try {
-				dos.writeUTF(msg);
-			} catch (IOException e) {
-				textArea.append("메시지 전송 오류: " + e.getMessage() + "\n");
-			}
+			if (!outbox.offer(msg)) closeStreams();
 		}
 
 		public void parseMsg(String str) {
-			// 클라이언트로부터 받은 메시지를 서버 로그에 출력
-			textArea.append(clientID + " 사용자로부터 수신한 메시지: " + str + "\n");
-			System.out.println(clientID + " 사용자로부터 수신한 메시지: " + str);
-
-			// '/' 구분자를 기준으로 프로토콜과 메시지를 분리
-			StringTokenizer st = new StringTokenizer(str, "/");
-			String protocol = st.nextToken();
-			String message = "";
-			if (st.hasMoreTokens()) {
-				message = st.nextToken(); // 첫 번째 인자
+			if (str.startsWith("File")) {
+				handleFileFrame(str);
+				return;
 			}
-
-			// 프로토콜 종류에 따라 분기 처리
-			switch (protocol) {
+			textArea.append(clientID + " 사용자로부터 수신한 메시지: " + str + "\n");
+			String[] fields = str.split("/", 3);
+			String target = fields.length > 1 ? fields[1] : "";
+			switch (fields[0]) {
 			case "Note":
-				handleNoteProtocol(st, message);
+				if (fields.length == 3) handleNoteProtocol(target, fields[2]);
 				break;
 			case "CreateRoom":
-				handleCreateRoomProtocol(message);
+				handleCreateRoomProtocol(target);
 				break;
 			case "JoinRoom":
-				handleJoinRoomProtocol(st, message);
+				handleJoinRoomProtocol(target);
 				break;
 			case "SendMsg":
-				handleSendMsgProtocol(st, message);
+				if (fields.length == 3) handleSendMsgProtocol(target, fields[2]);
 				break;
 			case "ClientExit":
-				handleClientExitProtocol();
+				closeStreams();
 				break;
 			case "ExitRoom":
-				handleExitRoomProtocol(message);
+				if (room != null && room.roomID.equals(target)) handleExitRoomProtocol();
 				break;
 			default:
-				log("알 수 없는 프로토콜: " + protocol);
 				break;
 			}
 		}
 
-		private void handleNoteProtocol(StringTokenizer st, String receiverID) {
-			// Note/받는사람ID/쪽지내용 형식의 프로토콜 처리
-			String note = st.nextToken(); // 쪽지 내용
-
-			// 전체 클라이언트 중에서 받는 사람 ID를 찾아 쪽지 전송
-			for (ClientInfo c : clientVC) {
+		private void handleNoteProtocol(String receiverID, String note) {
+			for (ClientInfo c : clientVC.toArray(new ClientInfo[0])) {
 				if (c.clientID.equals(receiverID)) {
-					c.sendMsg("Note/" + clientID + "/" + note); // Note/보낸사람ID/쪽지내용
+					c.sendMsg("Note/" + clientID + "/" + note);
 					break;
 				}
 			}
 		}
 
 		private void handleCreateRoomProtocol(String roomID) {
-			// 방 생성 요청 처리: CreateRoom/방이름
-			boolean roomExists = false;
-			// 같은 이름의 방이 이미 존재하는지 확인
-			for (RoomInfo r : roomVC) {
-				if (r.roomID.equals(roomID)) {
-					roomExists = true;
-					break;
+			if (room != null || roomID.isBlank()) return;
+			synchronized (outbox) {
+				synchronized (roomVC) {
+					if (findRoom(roomID) == null) {
+						room = new RoomInfo(roomID);
+						room.RoomClientVC.add(this);
+						roomVC.add(room);
+					}
 				}
+				if (room == null) {
+					sendMsg("CreateRoomFail/OK");
+					return;
+				}
+				sendMsg("CreateRoom/" + roomID);
 			}
-			if (roomExists) {
-				// 이미 존재하면 방 생성 실패 메시지 전송
-				sendMsg("CreateRoomFail/OK");
-			} else {
-				RoomInfo r = new RoomInfo(roomID, this);
-				roomVC.add(r);
-				this.roomID = roomID; // 현재 클라이언트의 방 ID 설정
-				sendMsg("CreateRoom/" + roomID); // 자기 자신에게 방 생성 성공 알림
-				broadCast("NewRoom/" + roomID); // 전체에게 새 방 생성 알림
-				broadCast("RoomJlistUpdate/Update"); // 방 목록 갱신 요청 방송
-			}
+			broadCast("NewRoom/" + roomID);
+			broadCast("RoomJlistUpdate/Update");
 		}
 
-		private void handleJoinRoomProtocol(StringTokenizer st, String roomID) {
-			// 방 참여 요청 처리: JoinRoom/방이름
-			for (RoomInfo r : roomVC) {
-				if (r.roomID.equals(roomID)) {
-					// 해당 방에 입장 메시지를 방 안의 모든 사람에게 방송
-					r.broadcastRoomMsg("JoinRoomMsg/가입/***" + clientID + "님이 입장하셨습니다.********");
-					// 방의 클라이언트 목록에 자신 추가
-					r.RoomClientVC.add(this);
-					this.roomID = roomID; // 현재 클라이언트의 방 ID 설정
-
-					sendMsg("JoinRoom/" + roomID); // 자신에게 방 참여 완료 메시지 전송
-					break;
+		private void handleJoinRoomProtocol(String roomID) {
+			if (room != null) return;
+			ClientInfo[] previous;
+			StoredFile[] history;
+			synchronized (outbox) {
+				synchronized (roomVC) {
+					room = findRoom(roomID);
+					if (room == null) return;
+					previous = room.RoomClientVC.toArray(new ClientInfo[0]);
+					history = room.files.values().toArray(new StoredFile[0]);
+					room.RoomClientVC.add(this);
 				}
+				// 방 입장 응답과 기존 파일 목록이 이후 게시 알림보다 먼저 도착하게 한다.
+				sendMsg("JoinRoom/" + roomID);
+				for (StoredFile file : history) sendMsg(file.notice());
 			}
+			for (ClientInfo c : previous)
+				c.sendMsg("JoinRoomMsg/가입/***" + clientID + "님이 입장하셨습니다.********");
 		}
 
-		private void handleSendMsgProtocol(StringTokenizer st, String roomID) {
-			// 방 내부 채팅 메시지 처리: SendMsg/방이름/메시지내용
-			String sendMsg = st.nextToken(); // 실제 보낼 메시지 내용
-			for (RoomInfo r : roomVC) {
-				if (r.roomID.equals(roomID)) {
-					// 해당 방에 있는 모든 클라이언트에게 메시지 방송
-					r.broadcastRoomMsg("SendMsg/" + clientID + "/" + sendMsg);
-				}
-			}
+		private void handleSendMsgProtocol(String roomID, String body) {
+			if (room != null && room.roomID.equals(roomID))
+				room.broadcastRoomMsg("SendMsg/" + clientID + "/" + body);
 		}
 
-		// 클라이언트 종료 처리
 		private void handleClientExitProtocol() {
-			try {
-				closeStreams();
-				clientVC.remove(this);
-				if (clientSocket != null && !clientSocket.isClosed()) {
-					clientSocket.close();
-					textArea.append(clientID + " Client Socket 종료.\n");
-				}
-
+			handleExitRoomProtocol();
+			if (clientVC.remove(this)) {
 				broadCast("ClientExit/" + clientID);
 				broadCast("ClientJlistUpdate/Update");
-
-			} catch (IOException e) {
-				logError("사용자 로그아웃 중 오류 발생", e);
 			}
 		}
 
-		private void handleExitRoomProtocol(String roomID) {
-			// 방 나가기 요청 처리: ExitRoom/방이름
-			this.roomID = ""; // 현재 사용자의 방 ID 초기화
-			log(clientID + " 사용자가 " + roomID + " 방에서 나감");
+		private void handleExitRoomProtocol() {
+			discardUpload();
+			RoomInfo oldRoom = room;
+			if (oldRoom == null) return;
+			outbox.leaveRoom(); // 마지막 멤버라면 파일을 삭제하기 전에 열린 읽기 핸들을 닫는다.
+			boolean lastMember;
+			synchronized (roomVC) {
+				room = null;
+				oldRoom.RoomClientVC.remove(this);
+				lastMember = oldRoom.RoomClientVC.isEmpty();
+				if (lastMember) roomVC.remove(oldRoom);
+			}
+			if (lastMember) {
+				for (StoredFile file : oldRoom.files.values()) deleteTemp(file.path());
+				broadCast("RoomOut/" + oldRoom.roomID);
+				broadCast("RoomJlistUpdate/Update");
+			} else {
+				oldRoom.broadcastRoomMsg("ExitRoomMsg/탈퇴/***" + clientID + "님이 채팅방에서 나갔습니다.********");
+			}
+		}
 
-			for (RoomInfo r : roomVC) {
-				if (r.roomID.equals(roomID)) {
-					// 방 안의 모든 클라이언트에게 퇴장 메시지 방송
-					r.broadcastRoomMsg("ExitRoomMsg/탈퇴/***" + clientID + "님이 채팅방에서 나갔습니다.********");
-					// 방의 클라이언트 목록에서 현재 사용자 제거
-					r.RoomClientVC.remove(this);
-					// 방에 남은 사람이 없으면 방 삭제
-					if (r.RoomClientVC.isEmpty()) {
-						roomVC.remove(r); // 방 목록에서 제거
-						broadCast("RoomOut/" + roomID); // 방 삭제 알림
-						broadCast("RoomJlistUpdate/Update"); // 방 목록 갱신 방송
-					}
+		private void handleFileFrame(String frame) {
+			String[] fields = frame.split("/", 5);
+			if (fields.length < 2 || !FileProtocol.validId(fields[1])) return;
+			String id = fields[1];
+			try {
+				switch (fields[0]) {
+				case "FileStart":
+					if (fields.length != 4 || room == null || upload != null)
+						throw new IllegalArgumentException("파일을 올릴 수 없는 상태입니다.");
+					String name = FileProtocol.decodeText(fields[2]);
+					long size = Long.parseLong(fields[3]);
+					if (!FileProtocol.validName(name) || size < 0 || size > FileProtocol.MAX_BYTES)
+						throw new IllegalArgumentException("파일 이름 또는 크기를 확인해 주세요.");
+					upload = new Upload(id, name, size);
+					break;
+				case "FileChunk":
+					if (!isUploading(id)) return;
+					if (fields.length != 3) throw new IllegalArgumentException();
+					upload.append(FileProtocol.decodeChunk(fields[2]));
+					break;
+				case "FileEnd":
+					if (!isUploading(id)) return;
+					if (fields.length != 2) throw new IllegalArgumentException();
+					finishUpload();
+					break;
+				case "FileAbort":
+					if (isUploading(id)) discardUpload();
+					break;
+				case "FileGet":
+					if (fields.length != 2) throw new IllegalArgumentException();
+					downloadFile(id);
+					break;
+				default:
 					break;
 				}
+			} catch (IOException | IllegalArgumentException e) {
+				if (!fields[0].equals("FileGet") && isUploading(id)) discardUpload();
+				SwingUtilities.invokeLater(() -> textArea.append(clientID + ": 파일 전송 실패 (" + id + ")\n"));
+				sendMsg("FileError/" + id + "/파일을 전송할 수 없습니다. 파일 크기와 채팅방 상태를 확인하세요.");
 			}
 		}
 
-		private void broadCast(String str) {
-			// 전체 접속 클라이언트에게 같은 메시지 방송
-			for (ClientInfo c : clientVC) {
-				c.sendMsg(str);
+		// 조각 수신, 완료, 취소는 요청 ID가 현재 업로드와 일치할 때만 처리한다.
+		private boolean isUploading(String id) {
+			return upload != null && upload.requestID.equals(id);
+		}
+
+		private void finishUpload() throws IOException {
+			// 받은 바이트 수가 처음 알린 크기와 일치해야 채팅방에 파일을 게시한다.
+			if (room == null || upload.written != upload.size) throw new IOException();
+			upload.out.close();
+			// 게시된 파일에는 새 ID를 붙인다. 원래 요청 ID는 보낸 사람에게 업로드 완료를 알릴 때 쓴다.
+			StoredFile file = new StoredFile(UUID.randomUUID().toString(), room.roomID, clientID,
+					upload.name, upload.size, upload.path);
+			ClientInfo[] recipients;
+			synchronized (roomVC) {
+				room.files.put(file.id(), file);
+				recipients = room.RoomClientVC.toArray(new ClientInfo[0]);
+			}
+			String request = upload.requestID;
+			upload = null; // 여기서부터 방이 파일을 소유한다.
+			SwingUtilities.invokeLater(() -> textArea.append(file.sender() + ": " + file.room() + " 방에 "
+					+ file.name() + " (" + file.size() + "바이트) 게시\n"));
+			String notice = file.notice();
+			// 보낸 사람도 자기 첨부를 클릭할 수 있도록 혼자 있는 방에서도 게시 알림을 보낸다.
+			sendMsg(notice);
+			sendMsg("FileUploaded/" + request);
+			for (ClientInfo c : recipients) {
+				if (c != this) c.sendMsg(notice);
 			}
 		}
 
-		private void log(String message) {
-			System.out.println(clientID + ": " + message);
+		private void downloadFile(String id) throws IOException {
+			StoredFile file;
+			synchronized (roomVC) {
+				// 다운로드 요청은 요청자가 현재 참여한 방의 첨부 목록에서만 찾는다.
+				file = room == null ? null : room.files.get(id);
+			}
+			if (file == null) throw new IOException();
+			outbox.download(id, file.path());
 		}
 
-		private void logError(String message, Exception e) {
-			System.err.println(clientID + ": " + message);
+		private void discardUpload() {
+			if (upload == null) return;
+			try {
+				upload.out.close();
+			} catch (IOException e) {
+				System.err.println("임시 파일 닫기 실패: " + e.getMessage());
+			}
+			deleteTemp(upload.path);
+			upload = null;
 		}
 
-		public void closeStreams() throws IOException {
-			if (dos != null) {
-				dos.close();
-			}
-			if (dis != null) {
-				dis.close();
-			}
-			if (clientSocket != null && !clientSocket.isClosed()) {
-				clientSocket.close();
-				textArea.append(clientID + " Client Socket 종료.\n");
+		private void broadCast(String message) {
+			for (ClientInfo c : clientVC.toArray(new ClientInfo[0])) c.sendMsg(message);
+		}
+
+		private void closeStreams() {
+			try {
+				clientSocket.close(); // 연결된 양쪽 스트림도 닫힌다.
+			} catch (IOException e) {
+				System.err.println("소켓 닫기 실패: " + e.getMessage());
+			} finally {
+				outbox.close();
 			}
 		}
 	}
 
-	class RoomInfo {
+	// 파일의 실제 서버 경로에는 클라이언트가 보낸 이름을 사용하지 않는다.
+	private static class Upload {
+		final String requestID, name;
+		final long size;
+		final Path path;
+		final OutputStream out;
+		long written;
 
-		private String roomID; // 방 이름(방 ID)
-		private Vector<ClientInfo> RoomClientVC; // 이 방에 참여 중인 클라이언트 목록
-
-		public RoomInfo(String roomID, ClientInfo c) {
-			this.roomID = roomID; // 방 이름 설정
-			this.RoomClientVC = new Vector<ClientInfo>(); // 방에 속한 클라이언트 벡터 생성
-			this.RoomClientVC.add(c); // 방을 만든 클라이언트를 첫 멤버로 추가
-
+		Upload(String requestID, String name, long size) throws IOException {
+			this.requestID = requestID;
+			this.name = name;
+			this.size = size;
+			path = Files.createTempFile("java-message-", ".upload");
+			try {
+				out = Files.newOutputStream(path);
+			} catch (IOException e) {
+				deleteTemp(path);
+				throw e;
+			}
 		}
 
-		public void broadcastRoomMsg(String message) {
-			// 이 방에 속한 모든 클라이언트에게 메시지 방송
-			for (ClientInfo c : RoomClientVC) {
-				c.sendMsg(message);
-			}
+		void append(byte[] chunk) throws IOException {
+			if (chunk.length == 0 || chunk.length > FileProtocol.CHUNK_BYTES || written + chunk.length > size)
+				throw new IOException();
+			out.write(chunk);
+			written += chunk.length;
+		}
+	}
+
+	private record StoredFile(String id, String room, String sender, String name, long size, Path path) {
+		// 채팅에는 파일 ID, 보낸 사람, 이름, 크기 등을 알리고 파일 내용은 다운로드 요청이 오면 보낸다.
+		String notice() {
+			return "FilePosted/" + id + "/" + FileProtocol.encodeText(room) + "/"
+					+ FileProtocol.encodeText(sender) + "/" + FileProtocol.encodeText(name) + "/" + size;
+		}
+	}
+
+	private static void deleteTemp(Path path) {
+		try {
+			Files.deleteIfExists(path);
+		} catch (IOException e) {
+			System.err.println("임시 파일 삭제 실패: " + e.getMessage());
+		}
+	}
+
+	private RoomInfo findRoom(String name) {
+		// 호출자가 roomVC를 잠근 상태에서 조회한다.
+		for (RoomInfo r : roomVC) if (r.roomID.equals(name)) return r;
+		return null;
+	}
+
+	class RoomInfo {
+		private final String roomID;
+		private final Vector<ClientInfo> RoomClientVC = new Vector<>();
+		// 늦게 입장한 사용자에게도 첨부를 게시 순서대로 보여 준다. 마지막 사람이 나가면 서버 파일도 정리한다.
+		private final Map<String, StoredFile> files = new LinkedHashMap<>();
+
+		RoomInfo(String roomID) {
+			this.roomID = roomID;
+		}
+
+		void broadcastRoomMsg(String message) {
+			for (ClientInfo c : RoomClientVC.toArray(new ClientInfo[0])) c.sendMsg(message);
 		}
 	}
 
