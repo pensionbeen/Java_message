@@ -1,6 +1,7 @@
 package client;
 
 import java.awt.Font;
+import java.awt.Image;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.KeyEvent;
@@ -119,9 +120,11 @@ public class Client2025 extends JFrame implements ActionListener, KeyListener {
 		loginJpanel.add(loginBtn);
 
 		try {
-			ImageIcon im = new ImageIcon("images/다람쥐.jpg");
-			img_Label = new JLabel(im);
-			img_Label.setBounds(12, 23, 344, 154);
+			ImageIcon original = new ImageIcon(Client2025.class.getResource("/images/다람쥐.jpg"));
+			int imageHeight = 154;
+			Image scaled = original.getImage().getScaledInstance(-1, imageHeight, Image.SCALE_SMOOTH);
+			img_Label = new JLabel(new ImageIcon(scaled), JLabel.CENTER);
+			img_Label.setBounds(12, 23, 344, imageHeight);
 			loginJpanel.add(img_Label);
 		} catch (Exception e) {
 			JOptionPane.showMessageDialog(this, "이미지 로딩 중 오류 발생.", "오류", JOptionPane.ERROR_MESSAGE);
