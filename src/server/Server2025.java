@@ -1,8 +1,9 @@
 package server;
 
+import GUI.ServerFrame;
 import common.FileProtocol;
-import java.awt.*;
-import java.awt.event.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -17,116 +18,56 @@ import java.util.UUID;
 import java.util.Vector;
 import java.util.concurrent.TimeUnit;
 
-import javax.swing.*;
-import javax.swing.border.EmptyBorder;
+import javax.swing.SwingUtilities;
 
-public class Server2025 extends JFrame implements ActionListener {
-	private static final long serialVersionUID = 1L;
-	private JPanel contentPane;
-	private JTextField port_tf; // 포트 번호 입력 필드
-	private JTextArea textArea = new JTextArea(); // 서버 로그 출력
-	private JButton startBtn = new JButton("서버 실행"); // 서버 시작 버튼
-	private JButton stopBtn = new JButton("서버 중지"); // 서버 중지 버튼
+public class Server2025 {
+	private final ServerFrame serverGUI = new ServerFrame();
 
 	// 소켓 생성 및 연결 부분
 	private ServerSocket serverSocket; // 서버 소켓
 	private final Vector<ClientInfo> connections = new Vector<>(); // 로그인 대기 중인 연결도 종료한다.
-	private int port = 12345; // 기본 포트 번호
 
 	// 기타 변수 관리
 	private Vector<ClientInfo> clientVC = new Vector<ClientInfo>(); // 클라이언트 정보 저장 벡터
 	private Vector<RoomInfo> roomVC = new Vector<RoomInfo>(); // 방 정보 저장 벡터
 
 	public Server2025() {
-		initGUI(); // GUI 초기화 메서드 호출
-		setupActionListeners(); // 버튼 리스너 설정
-	}
-
-	public void initGUI() {
-		setTitle("Server Application"); // 프레임 제목 설정
-		setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-		addWindowListener(new WindowAdapter() {
-			@Override public void windowClosing(WindowEvent e) {
+		serverGUI.startButton().addActionListener(event -> startServer());
+		serverGUI.stopButton().addActionListener(event -> stopServer());
+		serverGUI.addWindowListener(new WindowAdapter() {
+			@Override public void windowClosing(WindowEvent event) {
 				if (serverSocket != null && !serverSocket.isClosed()) stopServer();
 			}
 		});
-		setBounds(30, 100, 321, 370); // 프레임 위치 및 크기 설정
-
-		contentPane = new JPanel();
-		contentPane.setBorder(new EmptyBorder(5, 5, 5, 5)); // 패널 테두리 설정
-		setContentPane(contentPane);
-		contentPane.setLayout(new BorderLayout()); // 레이아웃 변경
-
-		JPanel topPanel = new JPanel();
-		contentPane.add(topPanel, BorderLayout.NORTH); // 상단 패널 추가
-
-		JLabel portNumberLabel = new JLabel("포트 번호");
-		topPanel.add(portNumberLabel); // 포트 번호 레이블 추가
-
-		port_tf = new JTextField();
-		port_tf.setColumns(20);
-		topPanel.add(port_tf); // 포트 번호 입력 필드 추가
-
-		JPanel bottomPanel = new JPanel();
-		contentPane.add(bottomPanel, BorderLayout.SOUTH); // 하단 패널 추가
-
-		startBtn.setBounds(12, 286, 138, 23);
-		bottomPanel.add(startBtn); // 서버 시작 버튼 추가
-
-		stopBtn.setBounds(155, 286, 138, 23);
-		bottomPanel.add(stopBtn);
-		stopBtn.setEnabled(false); // 처음 실행 시에는 중지 버튼 비활성화.
-
-		JScrollPane scrollPane = new JScrollPane();
-		contentPane.add(scrollPane, BorderLayout.CENTER);
-
-		textArea.setEditable(false);
-		scrollPane.setViewportView(textArea); // 로그 출력 영역 설정
-
-		this.setVisible(true); // 화면 보이기
-	}
-
-	void setupActionListeners() {
-		startBtn.addActionListener(this);
-		stopBtn.addActionListener(this);
-	}
-
-	@Override
-	public void actionPerformed(ActionEvent e) {
-		if (e.getSource() == startBtn) {
-			startServer();
-		} else if (e.getSource() == stopBtn) {
-			stopServer();
-		}
+		serverGUI.setVisible(true);
 	}
 
 	private void startServer() {
 		try {
-			port = Integer.parseInt(port_tf.getText().trim());
-			serverSocket = new ServerSocket(port);
-			textArea.append("서버가 포트 " + port + "에서 시작되었습니다.\n");
+			int requestedPort = Integer.parseInt(serverGUI.portText());
+			serverSocket = new ServerSocket(requestedPort);
+			int port = serverSocket.getLocalPort();
+			serverGUI.appendLog("서버가 포트 " + port + "에서 시작되었습니다.\n");
 
-			startBtn.setEnabled(false); // 서버 시작 후에는 시작 버튼 비활성화
-			port_tf.setEditable(false); // 서버 실행 중에는 포트 번호 수정 불가
-			stopBtn.setEnabled(true); // 서버 실행 후에는 중지 버튼 활성화
+			serverGUI.setRunning(port);
 
 			// 클라이언트 접속을 기다리는 스레드 시작
 			waitForClientConnection();
-		} catch (NumberFormatException e) {
-			textArea.append("잘못된 포트 번호입니다.\n");
+		} catch (IllegalArgumentException e) {
+			serverGUI.appendLog("잘못된 포트 번호입니다.\n");
 		} catch (IOException e) {
-			textArea.append("서버 시작 오류: " + e.getMessage() + "\n");
+			serverGUI.appendLog("서버 시작 오류: " + e.getMessage() + "\n");
 		}
 	}
 
 	private void stopServer() {
-		stopBtn.setEnabled(false);
+		serverGUI.setStopping();
 		ClientInfo[] clients;
 		synchronized (connections) {
 			try {
 				serverSocket.close();
 			} catch (IOException e) {
-				textArea.append("서버 종료 오류: " + e.getMessage() + "\n");
+				serverGUI.appendLog("서버 종료 오류: " + e.getMessage() + "\n");
 			}
 			clients = connections.toArray(new ClientInfo[0]);
 		}
@@ -150,8 +91,8 @@ public class Server2025 extends JFrame implements ActionListener {
 				Thread.currentThread().interrupt();
 			}
 			SwingUtilities.invokeLater(() -> {
-				startBtn.setEnabled(true);
-				port_tf.setEditable(true);
+				serverGUI.appendLog("서버가 중지되었습니다.\n");
+				serverGUI.setStopped();
 			});
 		}, "server-stop").start();
 	}
@@ -173,7 +114,7 @@ public class Server2025 extends JFrame implements ActionListener {
 					}
 				}
 			} catch (IOException e) {
-				if (!listener.isClosed()) textArea.append("클라이언트 연결 오류: " + e.getMessage() + "\n");
+				if (!listener.isClosed()) serverGUI.appendLog("클라이언트 연결 오류: " + e.getMessage() + "\n");
 			}
 		}, "server-accept").start();
 	}
@@ -232,7 +173,7 @@ public class Server2025 extends JFrame implements ActionListener {
 				for (RoomInfo r : roomVC.toArray(new RoomInfo[0])) sendMsg("OldRoom/" + r.roomID);
 				sendMsg("RoomJlistUpdate/Update");
 			}
-			textArea.append("new Client: " + clientID + "\n");
+			serverGUI.appendLog("new Client: " + clientID + "\n");
 			for (ClientInfo c : existing) c.sendMsg("NewClient/" + clientID);
 			broadCast("ClientJlistUpdate/Update");
 			return true;
@@ -265,7 +206,7 @@ public class Server2025 extends JFrame implements ActionListener {
 				handleFileFrame(str);
 				return;
 			}
-			textArea.append(clientID + " 사용자로부터 수신한 메시지: " + str + "\n");
+			serverGUI.appendLog(clientID + " 사용자로부터 수신한 메시지: " + str + "\n");
 			String[] fields = str.split("/", 3);
 			String target = fields.length > 1 ? fields[1] : "";
 			switch (fields[0]) {
@@ -412,7 +353,7 @@ public class Server2025 extends JFrame implements ActionListener {
 				}
 			} catch (IOException | IllegalArgumentException e) {
 				if (!fields[0].equals("FileGet") && isUploading(id)) discardUpload();
-				SwingUtilities.invokeLater(() -> textArea.append(clientID + ": 파일 전송 실패 (" + id + ")\n"));
+				serverGUI.appendLog(clientID + ": 파일 전송 실패 (" + id + ")\n");
 				sendMsg("FileError/" + id + "/파일을 전송할 수 없습니다. 파일 크기와 채팅방 상태를 확인하세요.");
 			}
 		}
@@ -436,8 +377,8 @@ public class Server2025 extends JFrame implements ActionListener {
 			}
 			String request = upload.requestID;
 			upload = null; // 여기서부터 방이 파일을 소유한다.
-			SwingUtilities.invokeLater(() -> textArea.append(file.sender() + ": " + file.room() + " 방에 "
-					+ file.name() + " (" + file.size() + "바이트) 게시\n"));
+			serverGUI.appendLog(file.sender() + ": " + file.room() + " 방에 "
+					+ file.name() + " (" + file.size() + "바이트) 게시\n");
 			String notice = file.notice();
 			// 보낸 사람도 자기 첨부를 클릭할 수 있도록 혼자 있는 방에서도 게시 알림을 보낸다.
 			sendMsg(notice);
@@ -550,6 +491,6 @@ public class Server2025 extends JFrame implements ActionListener {
 	}
 
 	public static void main(String[] args) {
-		new Server2025();
+		SwingUtilities.invokeLater(Server2025::new);
 	}
 }
